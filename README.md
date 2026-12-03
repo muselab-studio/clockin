@@ -46,6 +46,30 @@
 
 沒加這段的話，打卡功能照常運作，只是後台排班會顯示「沒有權限」、前台看不到班表。
 
+## 休息時數與可補休
+
+- 前台上方會顯示：今天的班（從班表來）、今日工時、今日休息、本月工時、本月休息、本月出勤，以及「目前可補休」
+- 休息時數就是打卡的「開始休息～結束休息」加總
+- 後台「出勤總覽」最下面的「可補休時數」可以填每位員工目前還能補休幾小時（可填 0.5）和備註，按「儲存可補休時數」；這是目前的餘額，不跟著月份變
+- 資料存在 Firestore 的 `compHours/{員工 uid}`（`hours`、`note`、`updatedAt`）
+
+### 啟用可補休要加的 Firestore 規則
+
+跟排班的規則放在一起（`match /databases/{database}/documents {` 裡面），然後按「發布」：
+
+```
+    // 可補休：管理員可以看、可以改；員工只能看自己的
+    match /compHours/{uid} {
+      allow read: if request.auth != null
+        && (request.auth.uid == uid
+            || request.auth.uid in get(/databases/$(database)/documents/meta/admins).data.uids);
+      allow write: if request.auth != null
+        && request.auth.uid in get(/databases/$(database)/documents/meta/admins).data.uids;
+    }
+```
+
+沒加這段的話，其他功能照常，只是後台的「可補休時數」會顯示「沒有權限」、前台不會出現可補休那一格。
+
 ## 工時怎麼算
 
 - 一段「上班 → 下班」算一個班次，歸在上班那天（跨午夜也算同一班）

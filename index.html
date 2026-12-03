@@ -67,6 +67,9 @@ input:focus,select:focus{outline:2px solid var(--accent);outline-offset:-1px;bor
 .punch button:disabled{opacity:.35;cursor:not-allowed}
 .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0}
 .stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+.stat b.plan{font-size:17px;line-height:1.4}
+.stat.wide{grid-column:1/-1;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+#compForm td input{margin:0}
 .stat b{display:block;font-size:20px;font-variant-numeric:tabular-nums}
 .list{list-style:none;margin:0;padding:0}
 .list li{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--line);gap:8px}
@@ -342,6 +345,9 @@ function makeDemoStore() {
     async deleteSchedule(id) { set("schedules", get("schedules", []).filter(s => s.id !== id)); },
     async getScheduleSettings() { return get("schedSettings", {}); },
     async saveScheduleSettings(v) { set("schedSettings", v); },
+    async listCompHours() { return get("compHours", {}); },
+    async getCompHours(uid) { return get("compHours", {})[uid] || null; },
+    async setCompHours(uid, v) { const all = get("compHours", {}); all[uid] = { hours: v.hours, note: v.note || "", updatedAt: Date.now(), by: me.uid }; set("compHours", all); },
   };
 }
 
@@ -455,6 +461,25 @@ async function makeFirebaseStore(cfg) {
     async deleteSchedule(id) { try { await F.deleteDoc(F.doc(db, "schedules", id)); } catch (e) { throw mapErr(e); } },
     async getScheduleSettings() { try { const s = await F.getDoc(schedSettingsRef); return s.exists() ? s.data() : {}; } catch (e) { throw mapErr(e); } },
     async saveScheduleSettings(v) { try { await F.setDoc(schedSettingsRef, v); } catch (e) { throw mapErr(e); } },
+    /* 可補休時數：compHours/{uid}，管理員填寫，員工只能看自己的 */
+    async listCompHours() {
+      try {
+        const out = {};
+        (await F.getDocs(F.collection(db, "compHours"))).forEach(d => { const x = d.data(); out[d.id] = { hours: x.hours ?? 0, note: x.note || "", updatedAt: x.updatedAt?.toMillis?.() ?? null }; });
+        return out;
+      } catch (e) { throw mapErr(e); }
+    },
+    async getCompHours(uid) {
+      try {
+        const d = await F.getDoc(F.doc(db, "compHours", uid));
+        if (!d.exists()) return null;
+        const x = d.data(); return { hours: x.hours ?? 0, note: x.note || "", updatedAt: x.updatedAt?.toMillis?.() ?? null };
+      } catch (e) { throw mapErr(e); }
+    },
+    async setCompHours(uid, v) {
+      try { await F.setDoc(F.doc(db, "compHours", uid), { hours: v.hours, note: v.note || "", by: auth.currentUser.uid, updatedAt: F.serverTimestamp() }); }
+      catch (e) { throw mapErr(e); }
+    },
   };
 }
 
@@ -513,7 +538,9 @@ const S = {
   colors: {},   // uid -> 顏色（存在 meta/schedule 的 colors）
   dropAsk: null,   // 拖曳班次放開後，詢問複製還是移動 { s, to, note }
   calHide: { admin: new Set(), staff: new Set() },
-  calView: { admin: "all", staff: "all" },   // 月曆顯示：all 全部 / work 只看上班 / off 只看休假   // 月曆上暫時關掉不看的人（各自存在自己的瀏覽器）
+  calView: { admin: "all", staff: "all" },
+  myComp: undefined,            // 前台：自己的可補休（null = 還沒填，undefined = 讀不到）
+  comp: null, compErr: null, compMsg: null,   // 後台：全部人的可補休 { uid: { hours, note, updatedAt } }   // 月曆顯示：all 全部 / work 只看上班 / off 只看休假   // 月曆上暫時關掉不看的人（各自存在自己的瀏覽器）
   staffCal: { month: fmtMonth(new Date()), list: null, sel: fmtDate(new Date()), err: null },   // 前台月班表
 };
 const app = document.getElementById("app");
@@ -572,6 +599,15 @@ function viewStaff() {
   const todayWork = todayShifts.reduce((a, s) => a + liveWork(s), 0);
   const monthWork = monthShifts.reduce((a, s) => a + liveWork(s), 0);
   const monthDays = new Set(monthShifts.filter(s => s.in).map(s => s.date)).size;
+  const todayBrk = todayShifts.reduce((a, s) => a + liveBrk(s), 0);
+  const monthBrk = monthShifts.reduce((a, s) => a + liveBrk(s), 0);
+  // 今天自己的班（從班表來）
+  const mine = (S.myUpcoming || []).filter(s => s.date === today);
+  const plan = S.crew === null ? `<span class="muted">讀取中…</span>`
+    : leavesOnly(mine).length ? `<span class="pill off">${esc(leaveLabel(leavesOnly(mine)[0]))}</span>`
+    : shiftsOnly(mine).length ? shiftsOnly(mine).sort(byStart).map(s => `${shiftLabel(s)}${homePill(s)}`).join("<br>")
+    : `<span class="muted">今天沒排班</span>`;
+  const comp = S.myComp;
   const todayPunches = S.mine.filter(p => fmtDate(p.ts) === today).sort((a, b) => b.ts - a.ts);
   const pill = { off: `<span class="pill off">未上班</span>`, work: `<span class="pill work">工作中</span>`, break: `<span class="pill break">休息中</span>` }[state];
   const can = { in: state === "off", break_start: state === "work", break_end: state === "break", out: state !== "off" };
@@ -593,9 +629,15 @@ function viewStaff() {
       ${S.msg ? `<div class="msg ${S.msg.kind}">${esc(S.msg.text)}</div>` : ""}
     </div>
     <div class="stats">
+      <div class="stat"><span class="muted small">今天的班</span><b class="plan">${plan}</b></div>
       <div class="stat"><span class="muted small">今日工時</span><b>${fmtDur(todayWork)}</b></div>
+      <div class="stat"><span class="muted small">今日休息</span><b>${fmtDur(todayBrk)}</b></div>
       <div class="stat"><span class="muted small">本月工時</span><b>${fmtDur(monthWork)}</b></div>
+      <div class="stat"><span class="muted small">本月休息</span><b>${fmtDur(monthBrk)}</b></div>
       <div class="stat"><span class="muted small">本月出勤</span><b>${monthDays} 天</b></div>
+      ${comp === undefined ? "" : `<div class="stat wide"><span class="muted small">目前可補休</span><b>${fmtH1(comp?.hours ?? 0)} 小時</b>
+        ${comp?.note ? `<span class="small">${esc(comp.note)}</span>` : ""}
+        ${comp?.updatedAt ? `<span class="muted small" style="margin-left:auto">${fmtStamp(comp.updatedAt)} 更新</span>` : ""}</div>`}
     </div>
     ${viewCrew()}
     ${viewStaffCal()}
@@ -664,6 +706,10 @@ function dayCount(where, items) {
   const n = S.calView[where] === "off" ? leavesOnly(items).length : shiftsOnly(items).length;
   return n ? `<span>${n} ${S.calView[where] === "off" ? "休" : "人"}</span>` : "";
 }
+
+const fmtH1 = h => { const v = Math.round((Number(h) || 0) * 100) / 100; return String(v); };
+const fmtStamp = ms => ms ? `${fmtDate(new Date(ms)).slice(5).replace("-", "/")} ${fmtTime(new Date(ms))}` : "";
+const COMP_HINT = "（如果是「沒有權限」，請確認 Firestore 規則已經加上可補休的部分，見 README）";
 
 /* 前台：整個月的班表（只能看，不能改） */
 function viewStaffCal() {
@@ -913,7 +959,36 @@ function viewSummary(A) {
     </table></div>
     <p class="small muted" style="margin:12px 0 0">點任一位員工可以看每天的明細、補登或刪除打卡。工時 = 上班到下班扣掉休息。</p>
   </div>
-  ${viewWeekly(A)}`;
+  ${viewWeekly(A)}
+  ${viewComp(A)}`;
+}
+
+/* 後台：每位員工目前可補休的時數（餘額，不分月份） */
+function viewComp(A) {
+  const C = S.comp;
+  const body = S.compErr ? `<div class="msg err">${esc(S.compErr)}</div>`
+    : !C ? `<div class="empty">讀取中…</div>`
+    : `<form id="compForm">
+      <div class="tablewrap"><table>
+        <thead><tr><th>姓名</th><th class="right">可補休（小時）</th><th>備註</th><th class="right">最後更新</th></tr></thead>
+        <tbody>${A.rows.map(r => {
+          const c = C[r.user.uid] || {};
+          return `<tr>
+            <td><b>${esc(r.user.displayName)}</b></td>
+            <td class="right"><input type="number" name="h_${esc(r.user.uid)}" step="0.5" inputmode="decimal" value="${c.hours ?? ""}" placeholder="0" style="width:96px;text-align:right" aria-label="${esc(r.user.displayName)} 可補休時數"></td>
+            <td><input name="n_${esc(r.user.uid)}" value="${esc(c.note || "")}" maxlength="60" placeholder="選填" aria-label="${esc(r.user.displayName)} 備註"></td>
+            <td class="right small muted">${c.updatedAt ? fmtStamp(c.updatedAt) : "—"}</td></tr>`;
+        }).join("")}</tbody>
+      </table></div>
+      ${S.compMsg ? `<div class="msg ${S.compMsg.kind}">${esc(S.compMsg.text)}</div>` : ""}
+      <button class="btn primary block" ${S.busy ? "disabled" : ""}>${S.busy ? "儲存中…" : "儲存可補休時數"}</button>
+    </form>`;
+  return `
+  <div class="card" style="margin-top:16px">
+    <h2 style="margin-bottom:4px">可補休時數</h2>
+    <div class="small muted" style="margin-bottom:10px">填每位員工「目前還可以補休」的時數（可填 0.5），員工在前台會看到自己的。這是目前的餘額，不跟著月份變；補休用掉後再回來改。</div>
+    ${A.rows.length ? body : `<div class="empty">還沒有員工帳號</div>`}
+  </div>`;
 }
 
 function viewWeekly(A) {
@@ -1279,8 +1354,13 @@ async function loadStaffCal() {
   }
 }
 
+async function loadMyComp() {
+  try { S.myComp = await S.store.getCompHours(S.me.uid); }
+  catch (e) { S.myComp = undefined; console.warn("讀取可補休時數失敗（如果還沒加 Firestore 規則，這是正常的）：", e); }
+}
+
 async function reloadStaff() {
-  await Promise.all([loadMine(), loadMyMonth(), loadStaffSchedule(), loadStaffCal()]);
+  await Promise.all([loadMine(), loadMyMonth(), loadStaffSchedule(), loadStaffCal(), loadMyComp()]);
 }
 
 // 某月份每位員工的出勤統計（出勤總覽和排班表共用）
@@ -1305,7 +1385,9 @@ async function fetchAdminRows(month) {
 }
 
 async function loadAdmin() {
-  S.admin = null; render();
+  S.admin = null; S.compMsg = null; render();
+  S.store.listCompHours().then(c => { S.comp = c; S.compErr = null; render(); })
+    .catch(e => { S.comp = null; S.compErr = "讀不到可補休時數：" + (e.message || e) + COMP_HINT; render(); });
   try {
     S.admin = { rows: await fetchAdminRows(S.month), month: S.month };
   } catch (e) {
@@ -1396,7 +1478,7 @@ function exportCSV() {
 function render() {
   // 重新畫面時保留表單裡已經填的內容
   const saved = {};
-  for (const id of ["fixForm", "addForm"]) {
+  for (const id of ["fixForm", "addForm", "compForm"]) {
     const f = document.getElementById(id);
     if (f) saved[id] = [...f.elements].filter(el => el.name).map(el => [el.name, el.value]);
   }
@@ -1625,7 +1707,7 @@ app.addEventListener("click", async e => {
 
   if (act === "role") { S.role = v; setMsg(null); if (v === "admin") await refreshAdminLeft(); render(); }
   else if (act === "mode") { S.mode = v; setMsg(null); if (S.role === "admin") await refreshAdminLeft(); render(); }
-  else if (act === "logout") { await S.store.signOut(); S.me = null; S.mine = []; S.admin = null; S.adminMsg = null; S.sched = null; S.day = null; S.schedMsg = null; S.crew = null; S.myUpcoming = []; S.colors = {}; S.dropAsk = null; S.mode = "signin"; setMsg(null); render(); }
+  else if (act === "logout") { await S.store.signOut(); S.me = null; S.mine = []; S.admin = null; S.adminMsg = null; S.sched = null; S.day = null; S.schedMsg = null; S.crew = null; S.myUpcoming = []; S.colors = {}; S.dropAsk = null; S.myComp = undefined; S.comp = null; S.compErr = null; S.compMsg = null; S.mode = "signin"; setMsg(null); render(); }
   else if (act === "punch") {
     if (S.busy) return;
     S.busy = true; setMsg(null); render();
@@ -1742,6 +1824,31 @@ app.addEventListener("submit", async e => {
       openDay(D.date);
       S.day.msg = { text: `${wasEdit ? "已更新" : "已加入"}：${who} ${shiftLabel(fm)}${fm.remote ? "（居家）" : ""}`, kind: "ok" };
     } catch (err) { D.msg = { text: "儲存失敗：" + (err.message || err) + RULES_HINT, kind: "err" }; }
+    S.busy = false; render();
+    return;
+  }
+
+  if (e.target.id === "compForm") {
+    const C = S.comp || {};
+    const changes = [];
+    for (const r of S.admin?.rows || []) {
+      const uid = r.user.uid;
+      const raw = String(f.get("h_" + uid) ?? "").trim(), note = String(f.get("n_" + uid) ?? "").trim();
+      const hours = raw === "" ? 0 : Math.round(Number(raw) * 100) / 100;
+      if (!Number.isFinite(hours)) { S.compMsg = { text: `${r.user.displayName} 的時數不是數字`, kind: "err" }; render(); return; }
+      const old = C[uid];
+      if (old ? (hours !== Number(old.hours ?? 0) || note !== (old.note || "")) : (raw !== "" || note !== "")) changes.push({ uid, hours, note });
+    }
+    if (!changes.length) { S.compMsg = { text: "沒有變更", kind: "ok" }; render(); return; }
+    S.busy = true; S.compMsg = null; render();
+    let done = 0;
+    try {
+      for (const c of changes) { await S.store.setCompHours(c.uid, { hours: c.hours, note: c.note }); done++; }
+      S.comp = await S.store.listCompHours();
+      S.compMsg = { text: `已儲存 ${done} 位員工的可補休時數`, kind: "ok" };
+    } catch (err) {
+      S.compMsg = { text: `儲存失敗（已存 ${done} 位）：` + (err.message || err) + COMP_HINT, kind: "err" };
+    }
     S.busy = false; render();
     return;
   }
